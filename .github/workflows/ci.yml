@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck & Verify
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 项目用 pnpm（pnpm-lock.yaml + packageManager 字段）。
+      # 历史 BUG：cache: npm 找不到 package-lock.json → CI 自 v0.8.0 起秒挂。
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # 版本读根 package.json 的 packageManager 字段，无需指定
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          # pnpm 11 要求 Node >= 22.13（v0.10.1 首跑挂在这：Node 20 下 pnpm.CMD 直接崩）
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        shell: bash
+        # --frozen-lockfile：OrchDesk 自己的 pnpm-lock.yaml 是源，禁止 CI 解析漂移。
+        run: pnpm install --frozen-lockfile
+
+      # dsh 底座（references/deepseek-harness）是 gitignore 的本地 clone：
+      # vendor-dsh 的 7 个 @deepseek-ai 包与插件类型解析都源自它，CI 必须自取上游并构建。
+      # commit 来自仓库根 dsh.lock，与 cordis.patch.yml 基线一致。禁止 clone 默认分支 tip。
+      - name: Fetch dsh base (deepseek-harness)
+        shell: bash
+        run: |
+          COMMIT=$(tr -d '[:space:]' < dsh.lock)
+          mkdir -p references
+          git init references/deepseek-harness
+          cd references/deepseek-harness
+          git remote add origin https://github.com/deepseek-ai/deepseek-harness.git
+          git fetch --depth 1 origin "$COMMIT"
+          git checkout --force FETCH_HEAD
+          cd ../..
+
+      - name: Build dsh libs
+        shell: bash
+        run: |
+          cd references/deepseek-harness
+          pnpm install --no-frozen-lockfile
+          npm run build:lib
+
+      # 插件 tsc 需要解析 @deepseek-ai/{cordis,schemastery,dsh-agent,dsh-session}；
+      # 与 vendor-dsh 同源（上游 vendor/ + 构建产物）物化到根 node_modules。
+      - name: Materialize dsh modules for typecheck
+        shell: bash
+        run: |
+          node -e "
+          const fs=require('fs'),path=require('path');
+          function cp(src,dst){fs.mkdirSync(dst,{recursive:true});for(const e of fs.readdirSync(src,{withFileTypes:true})){if(['node_modules','src','tests'].includes(e.name))continue;const s=path.join(src,e.name),d=path.join(dst,e.name);if(e.isDirectory())cp(s,d);else fs.copyFileSync(s,d);}}
+          const DSH='references/deepseek-harness';
+          const map={'vendor/cordis':'cordis','vendor/schemastery':'schemastery','packages/core/agent':'dsh-agent','packages/core/session':'dsh-session'};
+          for(const [src,dst] of Object.entries(map))cp(path.join(DSH,src),path.join('node_modules','@deepseek-ai',dst));
+          console.log('materialized',Object.keys(map).length,'dsh modules');
+          "
+
+      # lib/ 被 gitignore，CI 必须自建 9 个插件产物（vendor-dsh 只搬运不编译）。
+      - name: Build plugin libraries
+        shell: bash
+        run: |
+          for d in packages/plugin/*/; do
+            echo "== $d"
+            (cd "$d" && npx tsc -p tsconfig.json)
+          done
+
+      - name: Build Electron (TypeScript)
+        run: |
+          cd apps/desktop
+          npx tsc -p tsconfig.json
+
+      # e2e-fix-verify 需要本机 Chromium。
+      - name: Install Playwright Chromium
+        run: |
+          cd apps/desktop
+          npx playwright install chromium
+
+      - name: Verify
+        run: pnpm --filter @orchdesk/desktop run verify

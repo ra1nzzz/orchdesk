@@ -41,15 +41,24 @@ jobs:
 
       - name: Install dependencies
         shell: bash
-        # --no-frozen-lockfile：本地 lockfile 曾与 desktop 依赖漂移（6 项未入库），且本机
-        # pnpm fetch 受代理/safe-delete shim 干扰无法稳定重建 lockfile —— 由 CI 解析并收敛。
-        run: pnpm install --no-frozen-lockfile
+        # --frozen-lockfile：OrchDesk 自己的 pnpm-lock.yaml 是源，禁止 CI 解析漂移。
+        run: pnpm install --frozen-lockfile
 
       # dsh 底座（references/deepseek-harness）是 gitignore 的本地 clone：
       # vendor-dsh 的 7 个 @deepseek-ai 包与插件类型解析都源自它，CI 必须自取上游并构建。
+      # commit 来自仓库根 dsh.lock，与 cordis.patch.yml 基线一致。禁止 clone 默认分支 tip。
       - name: Fetch dsh base (deepseek-harness)
         shell: bash
-        run: git clone --depth 1 https://github.com/deepseek-ai/deepseek-harness.git references/deepseek-harness
+        run: |
+          COMMIT=$(tr -d '[:space:]' < dsh.lock)
+          mkdir -p references
+          git init references/deepseek-harness
+          cd references/deepseek-harness
+          git remote add origin https://github.com/deepseek-ai/deepseek-harness.git
+          git fetch --depth 1 origin "$COMMIT"
+          git checkout --force FETCH_HEAD
+          cd ../..
+
 
       - name: Build dsh libs
         shell: bash
